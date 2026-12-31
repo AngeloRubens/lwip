@@ -936,18 +936,18 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
       tcp_unlock(pcb);
       return NULL;
     }
+    pcb->syn_pending++;   /* reserve the place, then create the PCB without the listener lock */
+    tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
     npcb = tcp_listen_new_conn(pcb, tcphdr, tcp_data, ip_data, tcphdr->seqno);
     if (npcb == NULL) {
 #if TCP_LISTEN_BACKLOG
+      tcp_lock(pcb);
+      pcb->syn_pending--;
       tcp_unlock(pcb);
 #endif /* TCP_LISTEN_BACKLOG */
       return NULL;
     }
-#if TCP_LISTEN_BACKLOG
-    pcb->syn_pending++;
-    tcp_unlock(pcb);
-#endif /* TCP_LISTEN_BACKLOG */
     iss = tcp_next_iss(npcb);
     npcb->snd_wl2 = iss;
     npcb->snd_nxt = iss;
