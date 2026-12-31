@@ -1,0 +1,20 @@
+name: SYN cookie test (check only)
+on:
+  push:
+    branches: ['check/syncookie-**']
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        run: |
+          export H="$PWD/ci"
+          . ci/build.sh
+          gcc $F -fsanitize=address,undefined -fno-sanitize-recover=all $SRC -o syncookie
+          failed=""
+          for c in a b c d e f g h i j; do
+            ASAN_OPTIONS=detect_leaks=0 ./syncookie $c || failed="$failed $c"
+          done
+          echo "FAILED CASES:$failed"
+          test -z "$failed"
