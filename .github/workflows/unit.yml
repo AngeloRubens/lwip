@@ -1,0 +1,19 @@
+name: lwIP unit tests (check only)
+on:
+  push:
+    branches: ['check/syncookie-**']
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y check libsubunit-dev
+      - name: Build
+        run: |
+          mkdir -p ci-arch/arch
+          printf '#include <stdlib.h>\n#define LWIP_RAND() ((u32_t)rand())\n' > ci-arch/arch/cc.h
+          sources="$(ls src/api/*.c src/core/*.c src/core/ipv4/*.c src/core/ipv6/*.c) src/netif/ethernet.c src/netif/ppp/polarssl/md5.c src/apps/mdns/mdns.c src/apps/mqtt/mqtt.c"
+          tests="test/unit/lwip_unittests.c test/unit/arch/sys_arch.c $(ls test/unit/{api,core,dhcp,etharp,ip4,ip6,mdns,mqtt,tcp,udp}/*.c)"
+          gcc -g -DLWIP_INCLUDED_POLARSSL_MD5=1 -Isrc/include -Itest/unit -Ici-arch $sources $tests -o unittests $(pkg-config --cflags --libs check)
+      - name: Run
+        run: CK_FORK=no ./unittests
