@@ -769,15 +769,13 @@ tcp_syncookie_recv(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
   u32_t cookie = tcphdr->ackno - tcphdr->seqno; /* Reverse the sum with seqno done when sending the cookie. */
 
   u32_t t = TCP_SYNCOOKIE_PERIOD();
-  u32_t age;
+  u32_t age = (t - (cookie >> 27)) & 0x1f;
 
-  /* Also accept a cookie of the previous period: the periods are fixed, so a cookie
-     sent just before the end of one would otherwise expire right away. */
-  for (age = 0; age < 2; age++) {
-    if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data, t - age)) {
-      return (cookie >> 24) & 0x07;
-    }
-  }
+  if (age > 1)
+    return -1;
+  t = (t - age) & (0xffffffffUL >> 7);
+  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data, t))
+    return (cookie >> 24) & 0x07;
   return -1;
 }
 
@@ -892,6 +890,7 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
         tcp_unlock(pcb);
         return NULL;
       }
+      pcb->syn_pending++;   /* undone when the PCB leaves SYN_RCVD */
       tcp_unlock(pcb);
       LWIP_DEBUGF(TCP_DEBUG, ("TCP connection established %"U16_F" -> %"U16_F".\n", tcphdr->src, tcphdr->dest));
       npcb = tcp_listen_new_conn(pcb, tcphdr, tcp_data, ip_data, tcphdr->seqno - 1);
@@ -900,6 +899,10 @@ tcp_listen_input(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tcp_
         npcb->lastack = npcb->snd_wl2 = tcphdr->ackno - 1;
         npcb->snd_nxt = npcb->snd_lbb = tcphdr->ackno;
         npcb->mss = msstab[mss_idx];
+      } else {
+        tcp_lock(pcb);
+        pcb->syn_pending--;
+        tcp_unlock(pcb);
       }
       return npcb;
     }
