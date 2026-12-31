@@ -670,18 +670,21 @@ static const u16_t msstab[] = { /* should contain the most commonly used MSS val
 
 u8_t tcp_syncookie_secret[TCP_SYNCOOKIE_SECRET_SIZE];
 
+/* Time period of a SYN cookie: increments every 128 slow timer ticks (64 seconds). */
+#define TCP_SYNCOOKIE_PERIOD()  (tcp_ticks >> 7)
+
 /**
  * Calculates the cookie value to be sent as sequence number in a SYN-ACK packet and to be checked
  * in a received ACK packet.
  *
  * @param tcphdr TCP header of the received packet
  * @param ip_data data for the received packet computed by the IP input parser
+ * @param t time period the cookie belongs to (see TCP_SYNCOOKIE_PERIOD)
  * @return cookie value
  */
 static u32_t
-tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
+tcp_syncookie_calc(struct tcp_hdr *tcphdr, struct ip_globals *ip_data, u32_t t)
 {
-  u32_t t = (tcp_ticks >> 7);   /* increments every 64 seconds */
   md5_context md_ctx;
   u8_t hash[16];
 
@@ -747,7 +750,7 @@ tcp_syncookie_send(struct tcp_pcb_listen *pcb, struct tcp_hdr *tcphdr, struct tc
     }
   }
 
-  cookie = ((mss_idx << 24) | tcp_syncookie_calc(tcphdr, ip_data)) + tcphdr->seqno;
+  cookie = ((mss_idx << 24) | tcp_syncookie_calc(tcphdr, ip_data, TCP_SYNCOOKIE_PERIOD())) + tcphdr->seqno;
   tcp_synack(pcb, cookie, tcphdr->seqno + tcp_data->len, &ip_data->current_iphdr_dest, &ip_data->current_iphdr_src,
              tcphdr->dest, tcphdr->src);
 }
@@ -765,10 +768,17 @@ tcp_syncookie_recv(struct tcp_hdr *tcphdr, struct ip_globals *ip_data)
 {
   u32_t cookie = tcphdr->ackno - tcphdr->seqno; /* Reverse the sum with seqno done when sending the cookie. */
 
-  if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data))
-    return (cookie >> 24) & 0x07;
-  else
-    return -1;
+  u32_t t = TCP_SYNCOOKIE_PERIOD();
+  u32_t age;
+
+  /* Also accept a cookie of the previous period: the periods are fixed, so a cookie
+     sent just before the end of one would otherwise expire right away. */
+  for (age = 0; age < 2; age++) {
+    if ((cookie & 0xf8ffffff) == tcp_syncookie_calc(tcphdr, ip_data, t - age)) {
+      return (cookie >> 24) & 0x07;
+    }
+  }
+  return -1;
 }
 
 #endif
