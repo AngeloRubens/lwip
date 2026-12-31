@@ -27,3 +27,7 @@ typedef int sys_lock_t;
 #define SYS_ARCH_LOCK(l)        ((void)(l))
 #define SYS_ARCH_UNLOCK(l)      ((void)(l))
 #define SYS_ARCH_TRYLOCK(l)     ((void)(l), 1)
+
+#include <stdio.h>
+/* like Nanos, go on after a failed assertion, but report it */
+#define LWIP_PLATFORM_ASSERT(x) printf("  assertion failed: %s\n", _Generic((x), sstring: ((sstring *)&(__typeof__(x)[1]){ x })->ptr, default: "?"))

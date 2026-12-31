@@ -14,6 +14,8 @@ static struct netif netif;
 static ip4_addr_t local, remote, mask;
 static struct tcp_hdr sent;         /* last segment sent by the stack */
 static int accepted, resets;
+static struct tcp_pcb *last;
+static int opt_mss;
 
 u32_t sys_now(void) { return 0; }
 
@@ -34,15 +36,17 @@ static err_t init_if(struct netif *n) { n->output = output; n->mtu = 1500; retur
 
 static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err)
 {
-  (void)arg; (void)pcb;
-  if (err == ERR_OK)
-    accepted++;
+  (void)arg;
+  if (err == ERR_OK) {
+    accepted++, last = pcb;
+    tcp_backlog_accepted(pcb);   /* what an accept() does */
+  }
   return ERR_OK;
 }
 
 static void segment(u16_t port, u32_t seqno, u32_t ackno, u8_t flags)
 {
-  struct pbuf *p = pbuf_alloc(PBUF_RAW, IP_HLEN + TCP_HLEN, PBUF_RAM);
+  struct pbuf *p = pbuf_alloc(PBUF_RAW, IP_HLEN + TCP_HLEN + (opt_mss ? 4 : 0), PBUF_RAM);
   struct ip_hdr *ip = p->payload;
   struct tcp_hdr *tcp = (struct tcp_hdr *)((u8_t *)p->payload + IP_HLEN);
   memset(p->payload, 0, p->len);
@@ -56,46 +60,55 @@ static void segment(u16_t port, u32_t seqno, u32_t ackno, u8_t flags)
   tcp->dest = lwip_htons(80);
   tcp->seqno = lwip_htonl(seqno);
   tcp->ackno = lwip_htonl(ackno);
-  TCPH_HDRLEN_FLAGS_SET(tcp, TCP_HLEN / 4, flags);
+  TCPH_HDRLEN_FLAGS_SET(tcp, TCP_HLEN / 4 + (opt_mss ? 1 : 0), flags);
+  if (opt_mss) {
+    u8_t *o = (u8_t *)(tcp + 1);
+    o[0] = 2; o[1] = 4; o[2] = opt_mss >> 8; o[3] = opt_mss & 0xff;
+  }
   tcp->wnd = lwip_htons(8192);
   ip4_input(p, &netif);
 }
 
-static int run(u32_t periods, int want_accept)
+
+static struct tcp_pcb_listen *start(int backlog)
 {
   struct tcp_pcb *pcb = tcp_new(), *l;
-  const u32_t isn = 12345;
-  u32_t cookie;
-  int failed;
-  u16_t port = 1000 + 10 * periods;
-
   tcp_bind(pcb, IP_ADDR_ANY, 80);
-  l = tcp_listen_with_backlog(pcb, 1);
+  l = tcp_listen_with_backlog(pcb, backlog);
   tcp_accept(l, on_accept);
   accepted = resets = 0;
-  tcp_ticks = (10 << 7) + 127;                    /* last tick of a period */
-  segment(port, isn, 0, TCP_SYN);                 /* takes the only place in the SYN queue */
-  memset(&sent, 0, sizeof(sent));
-  segment(port + 1, isn, 0, TCP_SYN);             /* answered with a cookie */
-  if ((TCPH_FLAGS(&sent) & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK)) {
-    printf("periods %u: no SYN-ACK\n", (unsigned)periods);
-    return 1;
-  }
-  cookie = lwip_ntohl(sent.seqno);
-  if (periods)
-    tcp_ticks = (10 + periods) << 7;              /* first tick of a later period */
-  segment(port + 1, isn + 1, cookie + 1, TCP_ACK);
-  printf("periods %u: accepted %d, resets %d, want accepted %d\n", (unsigned)periods, accepted, resets, want_accept);
-  failed = accepted != want_accept || resets != !want_accept;   /* before the aborts below */
-  tcp_close(l);
-  while (tcp_active_pcbs)
-    tcp_abort(tcp_active_pcbs);
-  return failed;
+  return (struct tcp_pcb_listen *)l;
 }
 
-int main(void)
+/* fill a queue of one, return the cookie sent to port 2001 */
+static u32_t cookie_at(u32_t ticks)
 {
-  int failed;
+  tcp_ticks = ticks;
+  segment(2000, 777, 0, TCP_SYN);
+  segment(2001, 12345, 0, TCP_SYN);
+  return lwip_ntohl(sent.seqno);
+}
+
+static int age_case(const char *name, u32_t from, u32_t to, int mss, u32_t flip, int want)
+{
+  u32_t c;
+  start(1);
+  opt_mss = mss;
+  c = cookie_at(from);
+  opt_mss = 0;
+  tcp_ticks = to;
+  segment(2001, 12346, (c + 1) ^ flip, TCP_ACK);
+  printf("%s: accepted %d resets %d mss %d, want accepted %d\n", name, accepted, resets,
+         accepted ? last->mss : 0, want);
+  return accepted != want || (want && mss && last->mss != mss);
+}
+
+int main(int argc, char **argv)
+{
+  struct tcp_pcb_listen *l;
+  u32_t c;
+  int i, bad = 0;
+  (void)argc;
   lwip_init();
   IP4_ADDR(&local, 10, 0, 0, 1);
   IP4_ADDR(&remote, 10, 0, 0, 2);
@@ -104,9 +117,35 @@ int main(void)
   netif_set_up(&netif);
   netif_set_link_up(&netif);
   netif_set_default(&netif);
-  failed = run(0, 1);
-  failed += run(1, 1);
-  failed += run(2, 0);
-  printf("%s\n", failed ? "FAIL" : "PASS");
-  return failed != 0;
+  switch (argv[1][0]) {
+  case 'a': bad = age_case("last tick of next period, mss 1440", 1280, 1280 + 255, 1440, 0, 1); break;
+  case 'b': bad = age_case("two periods later", 1280, 1280 + 256, 1440, 0, 0); break;
+  case 'c': bad = age_case("tick counter wraps", 0xffffffffu, 0, 1460, 0, 1); break;
+  case 'd': bad = age_case("hash bit flipped", 1407, 1408, 1460, 0x100, 0); break;
+  case 'e': bad = age_case("mss index out of table", 1407, 1408, 0, 0x07000000, 0); break;
+  case 'f':   /* both the cookie client and the queued client complete */
+    l = start(1);
+    c = cookie_at(1280);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    printf("cookie accepted %d: syn_pending %d with one PCB still in SYN_RCVD\n", accepted, l->syn_pending);
+    bad = l->syn_pending != 1;
+    for (i = 0; i < 50; i++)
+      tcp_slowtmr();                              /* the queued client never answers */
+    printf("SYN_RCVD expired: syn_pending %d, want 0\n", l->syn_pending);
+    bad |= l->syn_pending != 0;
+    break;
+  case 'g':   /* the queue has emptied when the cookie comes back one period later */
+  case 'h':   /* the same within one period */
+    l = start(1);
+    c = cookie_at(argv[1][0] == 'g' ? 1407 : 1280);
+    for (i = 0; i < 50; i++)
+      tcp_slowtmr();
+    printf("SYN_RCVD expired: syn_pending %d\n", l->syn_pending);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    printf("late cookie accepted %d: syn_pending %d, want 0\n", accepted, l->syn_pending);
+    bad = l->syn_pending != 0;
+    break;
+  }
+  printf("case %s %s\n", argv[1], bad ? "FAIL" : "PASS");
+  return bad;
 }
