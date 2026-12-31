@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "lwip/init.h"
+#include "lwip/mem.h"
 #include "lwip/netif.h"
 #include "lwip/ip.h"
 #include "lwip/tcp.h"
@@ -70,6 +71,42 @@ static void segment(u16_t port, u32_t seqno, u32_t ackno, u8_t flags)
 }
 
 
+static u32_t cookie_at(u32_t ticks);
+
+/* passive_open hook: refuse the PCB, or fill the accept queue after the early check
+   (what a connection completing on another CPU does) so that a cookie PCB stays in SYN_RCVD */
+static int hook;
+static err_t passive_open(u8_t id, struct tcp_pcb_listen *lpcb, struct tcp_pcb *cpcb)
+{
+  (void)id; (void)cpcb;
+  if (hook == 1)
+    return ERR_MEM;
+  if (hook == 2)
+    lpcb->accepts_pending = lpcb->backlog;
+  return ERR_OK;
+}
+static const struct tcp_ext_arg_callbacks cbs = { NULL, passive_open };
+
+static int check(struct tcp_pcb_listen *l, const char *what, int got_acc, int syn, int acc)
+{
+  int bad = l->syn_pending != syn || accepted != got_acc || l->accepts_pending != acc;
+  printf("  %s: accepted %d syn_pending %d accepts_pending %d resets %d, want %d %d %d%s\n", what, accepted,
+         l->syn_pending, l->accepts_pending, resets, got_acc, syn, acc, bad ? "  <-- BAD" : "");
+  return bad;
+}
+
+/* one queued PCB plus a cookie PCB held in SYN_RCVD */
+static u32_t held(struct tcp_pcb_listen *l, int *bad)
+{
+  u32_t c = cookie_at(1280);
+  hook = 2;
+  segment(2001, 12346, c + 1, TCP_ACK);
+  hook = 0;
+  *bad |= check(l, "cookie PCB held", 0, 2, 1);
+  l->accepts_pending = 0;
+  return c;
+}
+
 static struct tcp_pcb_listen *start(int backlog)
 {
   struct tcp_pcb *pcb = tcp_new(), *l;
@@ -117,6 +154,70 @@ int main(int argc, char **argv)
   netif_set_up(&netif);
   netif_set_link_up(&netif);
   netif_set_default(&netif);
+  tcp_ext_arg_alloc_id();
+  switch (argv[1][0]) {
+  case 'k': case 'l': case 'm': case 'n': case 'o': case 'p': case 'q': case 'r':
+    l = start(1);
+    tcp_ext_arg_set_callbacks((struct tcp_pcb *)l, 0, &cbs);
+    break;
+  }
+  switch (argv[1][0]) {
+  case 'k':   /* ext args refuse a cookie PCB, then a SYN PCB */
+    c = cookie_at(1280);
+    hook = 1;
+    segment(2001, 12346, c + 1, TCP_ACK);
+    bad |= check(l, "cookie PCB refused", 0, 1, 0);
+    for (i = 0; i < 50; i++) tcp_slowtmr();
+    segment(2002, 1, 0, TCP_SYN);
+    bad |= check(l, "SYN PCB refused", 0, 0, 0);
+    break;
+  case 'l':   /* no memory for the cookie PCB */
+    c = cookie_at(1280);
+    while (mem_malloc(sizeof(struct tcp_pcb) - 16) != NULL);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    bad |= check(l, "cookie PCB not allocated", 0, 1, 0);
+    bad |= tcp_active_pcbs == NULL || tcp_active_pcbs->next != NULL;
+    break;
+  case 'm':   /* RST */
+    held(l, &bad);
+    segment(2001, 12346, 0, TCP_RST);
+    bad |= check(l, "cookie PCB reset", 0, 1, 0);
+    segment(2000, 778, 0, TCP_RST);
+    bad |= check(l, "queued PCB reset", 0, 0, 0);
+    break;
+  case 'n':   /* timeout */
+    held(l, &bad);
+    for (i = 0; i < 50; i++) tcp_slowtmr();
+    bad |= check(l, "both expired", 0, 0, 0);
+    break;
+  case 'o':   /* duplicate cookie ACK completes the held PCB, a third one changes nothing */
+    c = held(l, &bad);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    bad |= check(l, "duplicate ACK", 1, 1, 0);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    bad |= check(l, "third ACK", 1, 1, 0);
+    break;
+  case 'p':   /* abort of a held PCB */
+    held(l, &bad);
+    tcp_abort(tcp_active_pcbs);
+    bad |= check(l, "cookie PCB aborted", 0, 1, 0);
+    tcp_abort(tcp_active_pcbs);
+    bad |= check(l, "queued PCB aborted", 0, 0, 0);
+    break;
+  case 'q':   /* listener closed under two half-open PCBs; ASan watches */
+    c = held(l, &bad);
+    tcp_close((struct tcp_pcb *)l);
+    segment(2001, 12346, c + 1, TCP_ACK);
+    for (i = 0; i < 50; i++) tcp_slowtmr();
+    bad |= accepted != 0 || tcp_active_pcbs != NULL;
+    printf("  listener closed: accepted %d, PCBs left %d\n", accepted, tcp_active_pcbs != NULL);
+    break;
+  case 'r':   /* FIN on the ACK that completes a cookie handshake */
+    c = cookie_at(1280);
+    segment(2001, 12346, c + 1, TCP_ACK | TCP_FIN);
+    bad |= check(l, "ACK with FIN", 1, 1, 0);
+    break;
+  }
   switch (argv[1][0]) {
   case 'a': bad = age_case("last tick of next period, mss 1440", 1280, 1280 + 255, 1440, 0, 1); break;
   case 'b': bad = age_case("two periods later", 1280, 1280 + 256, 1440, 0, 0); break;
