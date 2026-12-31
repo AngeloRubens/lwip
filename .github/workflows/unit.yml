@@ -1,0 +1,20 @@
+name: lock order test (check only)
+on:
+  push:
+    branches: ['check/lockorder-**']
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        run: |
+          export H="$PWD/ci"
+          . ci/build.sh
+          gcc $F -pthread $(echo $SRC | sed 's#test_syncookie.c#test_deadlock.c#') -o deadlock
+          failed=""
+          for c in halfopen established; do
+            timeout 30 ./deadlock $c || failed="$failed $c"
+          done
+          echo "DEADLOCKED:$failed"
+          test -z "$failed"
